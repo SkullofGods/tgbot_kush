@@ -2,11 +2,14 @@ import json
 import logging
 import os
 from pathlib import Path
+from time import time
 from urllib.parse import urlparse
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import CommandStart
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
+from aiogram.utils.web_app import safe_parse_webapp_init_data
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 
@@ -22,6 +25,7 @@ WEBHOOK_PATH = "/webhook"
 HOST = "0.0.0.0"
 PORT = int(os.getenv("PORT", "3000"))
 WEBAPP_DIR = Path(__file__).parent / "webapp"
+MENU = {item["id"]: item for item in json.loads((WEBAPP_DIR / "items.json").read_text(encoding="utf-8"))}
 
 # Базовый URL бота (https://bot-xxx.bothost.tech)
 _parsed = urlparse(WEB_APP_URL)
@@ -46,37 +50,67 @@ async def cmd_start(message: Message):
     )
 
 
+class DeliveryError(Exception):
+    pass
+
+
+async def send_order(data: dict, user_name: str) -> None:
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list) or not data["items"]:
+        raise ValueError("Выбери хотя бы одну позицию.")
+
+    lines = [f"ХОЧУ от {user_name}", "", "Выбрано:"]
+    for selection in data["items"]:
+        # Older keyboards send the whole item instead of its ID.
+        item_id = selection.get("id") if isinstance(selection, dict) else selection
+        if type(item_id) is not int or item_id not in MENU:
+            raise ValueError("Меню изменилось. Открой его заново.")
+        item = MENU[item_id]
+        lines.append(f"• {item['title']} — {item['place']}")
+    note = data.get("note", "")
+    if not isinstance(note, str):
+        raise ValueError("Проверь текст комментария.")
+    if note.strip():
+        lines.extend(["", f"Комментарий: {note.strip()}"])
+    text = "\n".join(lines)
+    if len(text) > 4096:
+        raise ValueError("Сообщение слишком длинное. Сократи комментарий.")
+
+    try:
+        await bot.send_message(OWNER_CHAT_ID, text)
+    except (TelegramForbiddenError, TelegramBadRequest) as exc:
+        logger.exception("Telegram rejected the owner notification")
+        raise DeliveryError("Бот не смог написать получателю. Проверьте OWNER_CHAT_ID и доступ бота к чату. В личном чате получателю нужно нажать /start.") from exc
+    except TelegramAPIError as exc:
+        logger.exception("Failed to send owner notification")
+        raise DeliveryError("Не удалось подтвердить отправку через Telegram.") from exc
+
+
 @dp.message(F.web_app_data)
 async def handle_web_app_data(message: Message):
     try:
-        raw_data = message.web_app_data.data
-        data = json.loads(raw_data)
+        await send_order(json.loads(message.web_app_data.data), message.from_user.full_name)
+    except (ValueError, DeliveryError) as exc:
+        await message.answer(str(exc))
+        return
+    await message.answer("Запрос отправлен")
 
-        items = data.get("items", [])
-        user_name = data.get("user_name", "Кто-то")
-        note = data.get("note", "").strip()
 
-        if not items:
-            await message.answer("Ты ничего не выбрала 🥺")
-            return
+async def submit_order(request: web.Request) -> web.Response:
+    try:
+        launch = safe_parse_webapp_init_data(BOT_TOKEN, request.headers.get("X-Telegram-Init-Data", ""))
+        if not launch.user or not 0 <= time() - launch.auth_date.timestamp() <= 86400:
+            raise ValueError
+    except ValueError:
+        return web.json_response({"error": "Открой меню заново в Telegram."}, status=401)
 
-        lines = [
-            f"• {item.get('title', 'Без названия')} — {item.get('place', 'Без места')}"
-            for item in items
-        ]
-        text_for_owner = (
-            f"ХОЧУ от {user_name}\n\n"
-            f"Выбрано:\n" + "\n".join(lines)
-        )
-        if note:
-            text_for_owner += f"\n\nКомментарий: {note}"
-
-        await bot.send_message(OWNER_CHAT_ID, text_for_owner)
-        await message.answer("Запрос отправлен")
-
-    except Exception as e:
-        logger.exception("Failed to process web app data")
-        await message.answer(f"Ошибка обработки данных: {e}")
+    name = " ".join(filter(None, [launch.user.first_name, launch.user.last_name]))
+    try:
+        await send_order(await request.json(), name)
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    except DeliveryError as exc:
+        return web.json_response({"error": str(exc)}, status=502)
+    return web.json_response({"ok": True})
 
 
 async def health_handler(request: web.Request) -> web.Response:
@@ -107,6 +141,7 @@ def main():
 
     # Health check
     app.router.add_get("/health", health_handler)
+    app.router.add_post("/api/orders", submit_order)
 
     # Mini App — статические файлы
     for path in ("/", "/webapp", "/webapp/"):
