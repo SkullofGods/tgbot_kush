@@ -83,6 +83,11 @@ async def health_handler(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "status": "running"})
 
 
+async def open_menu(request: web.Request) -> web.Response:
+    menu_url = request.rel_url.with_path("/webapp/index.html").with_query(request.query)
+    raise web.HTTPFound(location=menu_url)
+
+
 async def on_startup(app: web.Application) -> None:
     webhook_url = f"{BASE_URL}{WEBHOOK_PATH}"
     logger.info(f"Setting webhook: {webhook_url}")
@@ -107,13 +112,12 @@ def main():
     app = web.Application()
 
     # Health check
-    app.router.add_get("/", health_handler)
     app.router.add_get("/health", health_handler)
 
     # Mini App — статические файлы
-    if WEBAPP_DIR.exists():
-        app.router.add_static("/webapp", path=str(WEBAPP_DIR), show_index=True)
-        logger.info(f"Serving webapp from {WEBAPP_DIR}")
+    for path in ("/", "/webapp", "/webapp/"):
+        app.router.add_get(path, open_menu)
+    app.router.add_static("/webapp", path=WEBAPP_DIR)
 
     # Telegram webhook
     SimpleRequestHandler(dispatcher=dp, bot=bot).register(app, path=WEBHOOK_PATH)
