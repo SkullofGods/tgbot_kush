@@ -91,14 +91,8 @@ async def open_menu(request: web.Request) -> web.Response:
 async def on_startup(app: web.Application) -> None:
     webhook_url = f"{BASE_URL}{WEBHOOK_PATH}"
     logger.info(f"Setting webhook: {webhook_url}")
-    await bot.set_webhook(webhook_url)
+    await bot.set_webhook(webhook_url, allowed_updates=dp.resolve_used_update_types())
     logger.info("Webhook set OK")
-
-
-async def on_shutdown(app: web.Application) -> None:
-    logger.info("Deleting webhook...")
-    await bot.delete_webhook()
-    await bot.session.close()
 
 
 def main():
@@ -124,7 +118,6 @@ def main():
     setup_application(app, dp, bot=bot)
 
     app.on_startup.append(on_startup)
-    app.on_shutdown.append(on_shutdown)
 
     logger.info(f"Starting server on {HOST}:{PORT}")
     web.run_app(app, host=HOST, port=PORT)
